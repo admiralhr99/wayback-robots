@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -278,5 +279,166 @@ func TestRequestableURL(t *testing.T) {
 		if got := requestableURL("https://ex.com", in); got != want {
 			t.Errorf("requestableURL(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestListSnapshotsPages(t *testing.T) {
+	var calls []url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		calls = append(calls, q)
+		switch q.Get("resumeKey") {
+		case "":
+			json.NewEncoder(w).Encode([][]string{
+				{"timestamp", "original", "digest"},
+				{"20150101000000", "https://t.com/robots.txt", "AAA"},
+				{"20150201000000", "https://t.com/robots.txt", "BBB"},
+				{},
+				{"KEY1"},
+			})
+		case "KEY1":
+			json.NewEncoder(w).Encode([][]string{
+				{"timestamp", "original", "digest"},
+				{"20160101000000", "https://t.com/robots.txt", "AAA"}, // repeat across the page boundary
+				{"20160201000000", "https://t.com/robots.txt", "CCC"},
+			})
+		default:
+			t.Errorf("unexpected resumeKey %q", q.Get("resumeKey"))
+		}
+	}))
+	defer srv.Close()
+	c := New(5 * time.Second)
+	c.HTTP.Transport = rewriteHost(srv.URL)
+	c.PageSize = 2
+	c.From, c.To = "2015", "2016"
+	snaps, err := c.ListSnapshots(context.Background(), "t.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range snaps {
+		got = append(got, s.Timestamp[:6]+":"+s.Digest)
+	}
+	if strings.Join(got, ",") != "201501:AAA,201502:BBB,201602:CCC" {
+		t.Fatalf("snapshots = %v", got)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("%d CDX calls, want 2", len(calls))
+	}
+	q := calls[0]
+	if q.Get("limit") != "2" || q.Get("showResumeKey") != "true" || q.Get("from") != "2015" || q.Get("to") != "2016" {
+		t.Errorf("query = %v", q)
+	}
+}
+
+func TestListSnapshotsEmptyAndPartial(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("resumeKey") {
+		case "":
+			if strings.Contains(r.URL.Query().Get("url"), "empty") {
+				w.Write([]byte("[]"))
+				return
+			}
+			json.NewEncoder(w).Encode([][]string{
+				{"timestamp", "original", "digest"},
+				{"20150101000000", "https://t.com/robots.txt", "AAA"},
+				{},
+				{"KEY1"},
+			})
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	c := New(5 * time.Second)
+	c.HTTP.Transport = rewriteHost(srv.URL)
+	c.Retries, c.BaseDelay = 1, time.Millisecond
+
+	snaps, err := c.ListSnapshots(context.Background(), "empty.com")
+	if err != nil || len(snaps) != 0 {
+		t.Fatalf("empty result: %v, %v", snaps, err)
+	}
+	snaps, err = c.ListSnapshots(context.Background(), "t.com")
+	if err == nil || !strings.Contains(err.Error(), "page 2") {
+		t.Fatalf("want a page 2 error, got %v", err)
+	}
+	if len(snaps) != 1 {
+		t.Fatalf("want the first page's snapshot kept, got %v", snaps)
+	}
+}
+
+func TestSample(t *testing.T) {
+	var snaps []Snapshot
+	for i := 0; i < 10; i++ {
+		snaps = append(snaps, Snapshot{Timestamp: string(rune('0' + i))})
+	}
+	ts := func(s []Snapshot) string {
+		var b strings.Builder
+		for _, x := range s {
+			b.WriteString(x.Timestamp)
+		}
+		return b.String()
+	}
+	for n, want := range map[int]string{0: "0123456789", 1: "0", 2: "09", 3: "049", 4: "0369", 10: "0123456789", 50: "0123456789"} {
+		if got := ts(Sample(snaps, n)); got != want {
+			t.Errorf("Sample(%d) = %s, want %s", n, got, want)
+		}
+	}
+}
+
+func TestParseRobotsDirectivesCommentsParams(t *testing.T) {
+	body := strings.Join([]string{
+		"User-agent: *",
+		"Disallow: /*?sessionid=",
+		"Disallow: /search?q=*&page=",
+		"Disallow: /*&sort=*",
+		"Disallow: /*?replytocom",
+		"Noindex: /drafts/",
+		"Clean-param: ref&utm_source /forum/",
+		"Clean-param: sid",
+		"# Disallow: /old-admin/",
+		"## Allow: /legacy/api/",
+		"# Disallow: everything below is for bots",
+		"# just a comment: with a colon",
+		"Host: www.t.com",
+	}, "\n")
+	type row struct {
+		dir, path string
+		com       bool
+		params    string
+	}
+	var got []row
+	for _, e := range parseRobots(body, "https://t.com", "2020", "snap") {
+		got = append(got, row{e.Directive, e.Path, e.Commented, strings.Join(e.Params, ",")})
+	}
+	want := []row{
+		{"disallow", "/*?sessionid=", false, "sessionid"},
+		{"disallow", "/search?q=*&page=", false, "q,page"},
+		{"disallow", "/*&sort=*", false, "sort"},
+		{"disallow", "/*?replytocom", false, "replytocom"},
+		{"noindex", "/drafts/", false, ""},
+		{"clean-param", "/forum/", false, "ref,utm_source"},
+		{"clean-param", "", false, "sid"},
+		{"disallow", "/old-admin/", true, ""},
+		{"allow", "/legacy/api/", true, ""},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d entries %+v, want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("entry %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestDedupeKeepsCommentedSeparate(t *testing.T) {
+	got := Dedupe([]Entry{
+		{Path: "/a/", Directive: "disallow", Timestamp: "2"},
+		{Path: "/a/", Directive: "disallow", Commented: true, Timestamp: "1"},
+		{Path: "/a/", Directive: "disallow", Timestamp: "3"},
+	})
+	if len(got) != 2 || got[0].Commented || !got[1].Commented || got[0].Timestamp != "2" {
+		t.Fatalf("got %+v", got)
 	}
 }

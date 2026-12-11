@@ -30,13 +30,15 @@ type Snapshot struct {
 	Digest    string `json:"digest,omitempty"`
 }
 
-// Entry is a path found in an archived robots.txt.
+// Entry is a rule found in an archived robots.txt.
 type Entry struct {
-	Path      string `json:"path"`
-	Directive string `json:"directive"`          // disallow, allow, sitemap
-	Timestamp string `json:"timestamp"`          // first snapshot it appeared in
-	URL       string `json:"url,omitempty"`      // path resolved against the target
-	Snapshot  string `json:"snapshot,omitempty"` // Wayback URL of that snapshot
+	Path      string   `json:"path,omitempty"`      // empty for a Clean-param rule without a path
+	Directive string   `json:"directive"`           // disallow, allow, noindex, sitemap, clean-param
+	Commented bool     `json:"commented,omitempty"` // the rule was commented out ("# Disallow: /old/")
+	Params    []string `json:"params,omitempty"`    // query parameter names the rule mentions
+	Timestamp string   `json:"timestamp"`           // first snapshot it appeared in
+	URL       string   `json:"url,omitempty"`       // path resolved against the target
+	Snapshot  string   `json:"snapshot,omitempty"`  // Wayback URL of that snapshot
 }
 
 // Client queries the Wayback Machine.
@@ -49,6 +51,13 @@ type Client struct {
 	MaxRetryWait time.Duration
 	// MaxBody is the largest response read; bigger ones are an error.
 	MaxBody int64
+	// PageSize is the number of CDX rows requested per page. Big sites have
+	// 100,000+ captures of robots.txt (google.com: 107,048 rows, 9.7 MB,
+	// ~50 s in one response), so the listing is paged with resume keys.
+	PageSize int
+	// From and To limit the captures listed, as Wayback timestamps (a
+	// prefix such as "2015" or "201503" is enough). Empty means no bound.
+	From, To string
 }
 
 // New returns a Client with sane defaults.
@@ -59,6 +68,7 @@ func New(timeout time.Duration) *Client {
 		BaseDelay:    time.Second,
 		MaxRetryWait: 30 * time.Second,
 		MaxBody:      10 << 20,
+		PageSize:     5000,
 	}
 }
 
@@ -67,41 +77,109 @@ func New(timeout time.Duration) *Client {
 // only merges adjacent identical captures, so a robots.txt that alternates
 // between versions still yields thousands of rows (github.com: ~14,000 rows,
 // 125 distinct versions); the rest are dropped here by digest.
+//
+// The listing is fetched in pages of PageSize rows. If a later page fails,
+// the snapshots listed so far are returned together with the error.
 func (c *Client) ListSnapshots(ctx context.Context, target string) ([]Snapshot, error) {
 	host := normalizeTarget(target)
+	pageSize := c.PageSize
+	if pageSize <= 0 {
+		pageSize = 5000
+	}
 	q := url.Values{
-		"url":      {host + "/robots.txt"},
-		"output":   {"json"},
-		"filter":   {"statuscode:200"},
-		"fl":       {"timestamp,original,digest"},
-		"collapse": {"digest"},
+		"url":           {host + "/robots.txt"},
+		"output":        {"json"},
+		"filter":        {"statuscode:200"},
+		"fl":            {"timestamp,original,digest"},
+		"collapse":      {"digest"},
+		"limit":         {strconv.Itoa(pageSize)},
+		"showResumeKey": {"true"},
 	}
-	body, err := c.get(ctx, cdxEndpoint+"?"+q.Encode())
-	if err != nil {
-		return nil, err
+	if c.From != "" {
+		q.Set("from", c.From)
 	}
-	// CDX JSON is an array of arrays; the first row is the header.
-	var rows [][]string
-	if err := json.Unmarshal(body, &rows); err != nil {
-		return nil, fmt.Errorf("parsing CDX response: %w", err)
+	if c.To != "" {
+		q.Set("to", c.To)
 	}
 	var out []Snapshot
 	seen := make(map[string]bool)
-	for i, row := range rows {
-		if i == 0 || len(row) < 2 {
-			continue
-		}
-		s := Snapshot{Timestamp: row[0], Original: row[1]}
-		if len(row) > 2 && row[2] != "" {
-			if seen[row[2]] {
-				continue // same content as an earlier capture
+	for page := 1; ; page++ {
+		body, err := c.get(ctx, cdxEndpoint+"?"+q.Encode())
+		if err != nil {
+			if page > 1 {
+				return out, fmt.Errorf("listing page %d: %w", page, err)
 			}
-			seen[row[2]] = true
-			s.Digest = row[2]
+			return nil, err
 		}
-		out = append(out, s)
+		rows, resume, err := parseCDXPage(body)
+		if err != nil {
+			if page > 1 {
+				return out, fmt.Errorf("listing page %d: %w", page, err)
+			}
+			return nil, err
+		}
+		for _, row := range rows {
+			s := Snapshot{Timestamp: row[0], Original: row[1]}
+			if len(row) > 2 && row[2] != "" {
+				if seen[row[2]] {
+					continue // same content as an earlier capture
+				}
+				seen[row[2]] = true
+				s.Digest = row[2]
+			}
+			out = append(out, s)
+		}
+		if resume == "" || resume == q.Get("resumeKey") {
+			return out, nil
+		}
+		q.Set("resumeKey", resume)
 	}
-	return out, nil
+}
+
+// parseCDXPage splits one page of CDX JSON output (with showResumeKey) into
+// its data rows and the resume key for the next page, if any. The page is a
+// header row, the data rows, then, when more pages follow, an empty row and
+// a one-element row holding the key. An empty result is "[]".
+func parseCDXPage(body []byte) (rows [][]string, resume string, err error) {
+	var all [][]string
+	if err := json.Unmarshal(body, &all); err != nil {
+		return nil, "", fmt.Errorf("parsing CDX response: %w", err)
+	}
+	for i, row := range all {
+		switch {
+		case i == 0:
+			// header
+		case len(row) == 0:
+			if i+1 < len(all) && len(all[i+1]) == 1 {
+				resume = all[i+1][0]
+			}
+			return rows, resume, nil
+		case len(row) >= 2:
+			rows = append(rows, row)
+		}
+	}
+	return rows, "", nil
+}
+
+// Sample keeps n snapshots spread evenly from the oldest to the newest (both
+// ends included when n >= 2). n <= 0, or n >= len(snaps), keeps them all.
+func Sample(snaps []Snapshot, n int) []Snapshot {
+	if n <= 0 || n >= len(snaps) {
+		return snaps
+	}
+	if n == 1 {
+		return snaps[:1]
+	}
+	out := make([]Snapshot, 0, n)
+	last := -1
+	for i := 0; i < n; i++ {
+		idx := i * (len(snaps) - 1) / (n - 1)
+		if idx != last {
+			out = append(out, snaps[idx])
+			last = idx
+		}
+	}
+	return out
 }
 
 // FetchPaths downloads one snapshot and extracts its robots.txt paths. The
@@ -213,7 +291,9 @@ func looksLikeHTML(body []byte) bool {
 	return strings.HasPrefix(h, "<!doctype html") || strings.HasPrefix(h, "<html") || strings.HasPrefix(h, "<head")
 }
 
-// parseRobots extracts Disallow, Allow and Sitemap targets.
+// parseRobots extracts Disallow, Allow, Noindex, Sitemap and Clean-param
+// rules. Commented-out rules ("# Disallow: /old-admin/") are returned too,
+// marked Commented; the caller decides whether to keep them.
 func parseRobots(body, target, ts, snapshotURL string) []Entry {
 	var out []Entry
 	body = strings.TrimPrefix(body, "\uFEFF") // a BOM would hide the first directive
@@ -221,8 +301,13 @@ func parseRobots(body, target, ts, snapshotURL string) []Entry {
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" {
 			continue
+		}
+		commented := false
+		if strings.HasPrefix(line, "#") {
+			commented = true
+			line = strings.TrimSpace(strings.TrimLeft(line, "#"))
 		}
 		key, val, ok := strings.Cut(line, ":")
 		if !ok {
@@ -235,26 +320,91 @@ func parseRobots(body, target, ts, snapshotURL string) []Entry {
 		if val == "" {
 			continue
 		}
-		var directive string
-		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "disallow":
-			directive = "disallow"
-		case "allow":
-			directive = "allow"
-		case "sitemap":
-			directive = "sitemap"
+		directive := strings.ToLower(strings.TrimSpace(key))
+		switch directive {
+		case "disallow", "allow", "noindex", "sitemap", "clean-param":
 		default:
 			continue
 		}
-		out = append(out, Entry{
-			Path:      val,
-			Directive: directive,
-			Timestamp: ts,
-			URL:       requestableURL(target, val),
-			Snapshot:  snapshotURL,
-		})
+		// In a comment, "Disallow: everything below" is prose, not a rule.
+		if commented && !looksLikeRule(directive, val) {
+			continue
+		}
+		e := Entry{Directive: directive, Commented: commented, Timestamp: ts, Snapshot: snapshotURL}
+		if directive == "clean-param" {
+			// Clean-param: p1&p2 [/path]
+			names, p, _ := strings.Cut(val, " ")
+			e.Params = paramNames(names, true)
+			e.Path = strings.TrimSpace(p)
+			if len(e.Params) == 0 && e.Path == "" {
+				continue
+			}
+		} else {
+			e.Path = val
+			if directive != "sitemap" {
+				e.Params = ruleParams(val)
+			}
+		}
+		if e.Path != "" {
+			e.URL = requestableURL(target, e.Path)
+		}
+		out = append(out, e)
 	}
 	return out
+}
+
+// looksLikeRule reports whether the value of a commented-out directive is a
+// path or URL rather than words.
+func looksLikeRule(directive, val string) bool {
+	if directive == "clean-param" {
+		return !strings.ContainsAny(val, "()")
+	}
+	return strings.HasPrefix(val, "/") || strings.HasPrefix(val, "*") ||
+		strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://")
+}
+
+// ruleParams returns the query parameter names a rule mentions:
+// "/*?sessionid=" -> sessionid, "/*&sort=*" -> sort, "/*?replytocom" ->
+// replytocom, "/search?q=*&page=" -> q, page.
+func ruleParams(rule string) []string {
+	i := strings.IndexAny(rule, "?&")
+	if i < 0 {
+		return nil
+	}
+	return paramNames(rule[i+1:], false)
+}
+
+// paramNames splits "a=1&b&c=*" into valid parameter names. With
+// cleanParam, the separator is only "&" (Yandex Clean-param syntax).
+func paramNames(s string, cleanParam bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	split := func(r rune) bool { return r == '&' || (!cleanParam && r == '?') }
+	for _, part := range strings.FieldsFunc(s, split) {
+		name, _, _ := strings.Cut(part, "=")
+		name = strings.Trim(name, "*$ ")
+		if name == "" || !validParam(name) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func validParam(s string) bool {
+	if len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '_', r == '-', r == '.', r == '[', r == ']':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // resolve turns a robots path into an absolute URL against target. A value
@@ -314,12 +464,15 @@ func normalizeTarget(target string) string {
 	return strings.TrimRight(target, "/")
 }
 
-// Dedupe collapses entries to one per (directive, path), keeping the earliest
-// timestamp, and sorts them by path.
+// Dedupe collapses entries to one per rule (directive, path, parameters,
+// commented or not), keeping the earliest timestamp, and sorts them by path.
 func Dedupe(entries []Entry) []Entry {
 	seen := make(map[string]Entry)
 	for _, e := range entries {
-		key := e.Directive + " " + e.Path
+		key := e.Directive + " " + e.Path + " " + strings.Join(e.Params, "&")
+		if e.Commented {
+			key = "#" + key
+		}
 		if prev, ok := seen[key]; !ok || e.Timestamp < prev.Timestamp {
 			seen[key] = e
 		}
@@ -332,7 +485,13 @@ func Dedupe(entries []Entry) []Entry {
 		if out[i].Path != out[j].Path {
 			return out[i].Path < out[j].Path
 		}
-		return out[i].Directive < out[j].Directive
+		if out[i].Directive != out[j].Directive {
+			return out[i].Directive < out[j].Directive
+		}
+		if out[i].Commented != out[j].Commented {
+			return !out[i].Commented
+		}
+		return strings.Join(out[i].Params, "&") < strings.Join(out[j].Params, "&")
 	})
 	return out
 }

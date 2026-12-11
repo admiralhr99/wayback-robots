@@ -21,7 +21,7 @@ import (
 	"github.com/admiralhr99/wayback-robots/internal/archive"
 )
 
-const version = "0.2.1"
+const version = "0.3.0"
 
 type options struct {
 	domain      string
@@ -29,6 +29,10 @@ type options struct {
 	timeout     time.Duration
 	urls        bool
 	jsonOut     bool
+	params      bool
+	comments    bool
+	limit       int
+	from, to    string
 	silent      bool
 	showVersion bool
 }
@@ -44,6 +48,11 @@ func run() int {
 	flag.DurationVar(&o.timeout, "timeout", 20*time.Second, "HTTP timeout per request")
 	flag.BoolVar(&o.urls, "u", false, "Print full resolved URLs instead of raw robots paths")
 	flag.BoolVar(&o.jsonOut, "json", false, "Print results as JSON lines")
+	flag.BoolVar(&o.params, "params", false, "Print the query parameter names found in the rules instead of paths")
+	flag.BoolVar(&o.comments, "comments", false, "Also report commented-out rules (# Disallow: /old/)")
+	flag.IntVar(&o.limit, "limit", 0, "Fetch at most N robots.txt versions, spread evenly from oldest to newest (0 = all)")
+	flag.StringVar(&o.from, "from", "", "Only snapshots from this time on (Wayback timestamp prefix: 2015, 201503, 20150301)")
+	flag.StringVar(&o.to, "to", "", "Only snapshots up to this time (same format as -from)")
 	flag.BoolVar(&o.silent, "silent", false, "Only print results, no logs")
 	flag.BoolVar(&o.showVersion, "version", false, "Print version and exit")
 	flag.Parse()
@@ -54,6 +63,24 @@ func run() int {
 	}
 	if o.concurrency < 1 {
 		fmt.Fprintln(os.Stderr, "error: -c must be at least 1")
+		return 2
+	}
+	if o.limit < 0 {
+		fmt.Fprintln(os.Stderr, "error: -limit must be 0 or more")
+		return 2
+	}
+	if o.params && (o.urls || o.jsonOut) {
+		fmt.Fprintln(os.Stderr, "error: -params can't be combined with -u or -json (JSON lines already carry params)")
+		return 2
+	}
+	for _, f := range []struct{ name, v string }{{"-from", o.from}, {"-to", o.to}} {
+		if !validTimestamp(f.v) {
+			fmt.Fprintf(os.Stderr, "error: %s must be a Wayback timestamp prefix (digits, 4 to 14 of them: 2015, 20150301)\n", f.name)
+			return 2
+		}
+	}
+	if k := min(len(o.from), len(o.to)); k > 0 && o.from[:k] > o.to[:k] {
+		fmt.Fprintln(os.Stderr, "error: -from is after -to")
 		return 2
 	}
 
@@ -71,6 +98,7 @@ func run() int {
 	defer stop()
 
 	client := archive.New(o.timeout)
+	client.From, client.To = o.from, o.to
 	out := bufio.NewWriter(os.Stdout)
 	var printed, failed int
 	for _, target := range targets {
@@ -99,7 +127,11 @@ func run() int {
 			return 1
 		}
 	}
-	logf(o, "done: %d unique paths", printed)
+	what := "paths"
+	if o.params {
+		what = "parameters"
+	}
+	logf(o, "done: %d unique %s", printed, what)
 	if ctx.Err() != nil {
 		return 130
 	}
@@ -112,9 +144,18 @@ func run() int {
 func collect(ctx context.Context, client *archive.Client, target string, o options) ([]archive.Entry, error) {
 	snaps, err := client.ListSnapshots(ctx, target)
 	if err != nil {
-		return nil, fmt.Errorf("listing snapshots: %w", err)
+		if len(snaps) == 0 || ctx.Err() != nil {
+			return nil, fmt.Errorf("listing snapshots: %w", err)
+		}
+		logf(o, "[%s] listing incomplete, continuing with %d versions: %v", target, len(snaps), err)
 	}
-	logf(o, "[%s] %d robots.txt snapshots", target, len(snaps))
+	total := len(snaps)
+	snaps = archive.Sample(snaps, o.limit)
+	if len(snaps) < total {
+		logf(o, "[%s] %d robots.txt versions, fetching %d (-limit)", target, total, len(snaps))
+	} else {
+		logf(o, "[%s] %d robots.txt versions", target, total)
+	}
 	if len(snaps) == 0 {
 		return nil, nil
 	}
@@ -144,7 +185,12 @@ loop:
 				return
 			}
 			mu.Lock()
-			all = append(all, entries...)
+			for _, e := range entries {
+				if e.Commented && !o.comments {
+					continue
+				}
+				all = append(all, e)
+			}
 			mu.Unlock()
 		}(s)
 	}
@@ -152,33 +198,68 @@ loop:
 	return archive.Dedupe(all), nil
 }
 
-// emit writes the entries and returns how many it printed. With -u, rules
-// that reduce to the same URL (/admin/ and /admin/*) are printed once, and
-// wildcard-only rules (no requestable URL) are skipped.
+// emit writes the entries and returns how many lines it printed. Paths and
+// URLs are printed once each (a path can be both disallowed and allowed, or
+// /admin/ and /admin/* reduce to one URL); wildcard-only rules have no URL
+// and are skipped with -u. With -params, the parameter names are printed.
 func emit(out *bufio.Writer, entries []archive.Entry, o options) (int, error) {
 	enc := json.NewEncoder(out)
-	seenURL := make(map[string]bool)
+	seen := make(map[string]bool)
 	n := 0
+	print := func(s string) error {
+		if s == "" || seen[s] {
+			return nil
+		}
+		seen[s] = true
+		n++
+		_, err := fmt.Fprintln(out, s)
+		return err
+	}
+	if o.params {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Params...)
+		}
+		sort.Strings(names)
+		for _, p := range names {
+			if err := print(p); err != nil {
+				return n, err
+			}
+		}
+		return n, nil
+	}
 	for _, e := range entries {
 		var err error
 		switch {
 		case o.jsonOut:
 			err = enc.Encode(e)
+			n++
 		case o.urls:
-			if e.URL == "" || seenURL[e.URL] {
-				continue
-			}
-			seenURL[e.URL] = true
-			_, err = fmt.Fprintln(out, e.URL)
+			err = print(e.URL)
 		default:
-			_, err = fmt.Fprintln(out, e.Path)
+			err = print(e.Path)
 		}
 		if err != nil {
 			return n, err
 		}
-		n++
 	}
 	return n, nil
+}
+
+// validTimestamp accepts "" or a Wayback timestamp prefix: 4 to 14 digits.
+func validTimestamp(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) < 4 || len(s) > 14 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func readTargets(domain string) ([]string, error) {
