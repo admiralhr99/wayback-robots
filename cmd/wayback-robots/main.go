@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -20,7 +21,7 @@ import (
 	"github.com/admiralhr99/wayback-robots/internal/archive"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 type options struct {
 	domain      string
@@ -71,8 +72,7 @@ func run() int {
 
 	client := archive.New(o.timeout)
 	out := bufio.NewWriter(os.Stdout)
-	defer out.Flush()
-	var printed int
+	var printed, failed int
 	for _, target := range targets {
 		if ctx.Err() != nil {
 			break
@@ -82,15 +82,28 @@ func run() int {
 			if ctx.Err() != nil {
 				break
 			}
+			failed++
 			logf(o, "[%s] %v", target, err)
 			continue
 		}
-		printed += emit(out, entries, o)
-		out.Flush()
+		n, werr := emit(out, entries, o)
+		printed += n
+		if werr == nil {
+			werr = out.Flush()
+		}
+		if werr != nil {
+			if !errors.Is(werr, syscall.EPIPE) {
+				fmt.Fprintf(os.Stderr, "error: writing output: %v\n", werr)
+			}
+			return 1
+		}
 	}
 	logf(o, "done: %d unique paths", printed)
 	if ctx.Err() != nil {
 		return 130
+	}
+	if failed > 0 && failed == len(targets) {
+		return 1 // nothing could be listed at all
 	}
 	return 0
 }
@@ -111,12 +124,14 @@ func collect(ctx context.Context, client *archive.Client, target string, o optio
 		all []archive.Entry
 		sem = make(chan struct{}, o.concurrency)
 	)
+loop:
 	for _, s := range snaps {
-		if ctx.Err() != nil {
-			break
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(s archive.Snapshot) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -136,32 +151,41 @@ func collect(ctx context.Context, client *archive.Client, target string, o optio
 	return archive.Dedupe(all), nil
 }
 
-func emit(out *bufio.Writer, entries []archive.Entry, o options) int {
+// emit writes the entries and returns how many it printed. With -u, rules
+// that reduce to the same URL (/admin/ and /admin/*) are printed once, and
+// wildcard-only rules (no requestable URL) are skipped.
+func emit(out *bufio.Writer, entries []archive.Entry, o options) (int, error) {
 	enc := json.NewEncoder(out)
+	seenURL := make(map[string]bool)
 	n := 0
 	for _, e := range entries {
+		var err error
 		switch {
 		case o.jsonOut:
-			enc.Encode(e)
+			err = enc.Encode(e)
 		case o.urls:
-			if e.URL == "" {
+			if e.URL == "" || seenURL[e.URL] {
 				continue
 			}
-			fmt.Fprintln(out, e.URL)
+			seenURL[e.URL] = true
+			_, err = fmt.Fprintln(out, e.URL)
 		default:
-			fmt.Fprintln(out, e.Path)
+			_, err = fmt.Fprintln(out, e.Path)
+		}
+		if err != nil {
+			return n, err
 		}
 		n++
 	}
-	return n
+	return n, nil
 }
 
 func readTargets(domain string) ([]string, error) {
 	if domain != "" {
 		return []string{strings.TrimSpace(domain)}, nil
 	}
-	fi, _ := os.Stdin.Stat()
-	if fi.Mode()&os.ModeCharDevice != 0 {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice != 0 {
 		return nil, nil // nothing piped
 	}
 	var targets []string

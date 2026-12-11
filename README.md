@@ -4,8 +4,8 @@ Extract paths from **historical `robots.txt` snapshots** on the [Wayback Machine
 
 ## How it works
 
-1. Query the Wayback CDX API for every `200` snapshot of `<target>/robots.txt`, collapsed by content digest (one per unique version).
-2. Fetch each unique snapshot's raw content.
+1. Query the Wayback CDX API for every `200` snapshot of `<target>/robots.txt` (the target is reduced to its origin, so `https://example.com/blog?x=1` works too) and keep one capture per distinct content digest. CDX's own `collapse=digest` only merges *adjacent* identical captures: for github.com it returns ~14,000 rows for 125 distinct versions, so the deduplication is done client-side.
+2. Fetch each unique snapshot's original bytes (`id_`), skipping captures that are really HTML pages.
 3. Parse `Disallow`, `Allow` and `Sitemap` directives, deduplicate, and print the paths (or full URLs).
 
 ## Install
@@ -36,4 +36,6 @@ cat domains.txt | wayback-robots -u | httpx -mc 200   # which old paths still re
 ## Notes
 
 - Sitemaps are often absolute URLs; they're reported as-is.
-- The Wayback Machine rate-limits heavy use; 5xx/429 responses are retried with backoff.
+- Raw output keeps rules exactly as written (`/*?sessionid=`, `/admin/*/edit`). With `-u`, rules become requestable URLs: cut at the first `*`, a trailing `$` dropped, wildcard-only rules skipped and duplicates printed once (`/admin/` and `/admin/*` give one URL). JSON output has both `path` and `url`.
+- The Wayback Machine rate-limits heavy use; 5xx/429 responses are retried with exponential backoff (1s, 2s, 4s), honouring `Retry-After` up to 30s.
+- Exit status is 1 when no target could be listed at all (network down, CDX unreachable), 130 on Ctrl+C.
