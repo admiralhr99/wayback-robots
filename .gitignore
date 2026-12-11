@@ -1,0 +1,8 @@
+/wayback-robots
+/linkgrep
+/paramforge
+/backupwords
+*.exe
+*.test
+*.out
+dist/
