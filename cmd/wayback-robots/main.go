@@ -21,7 +21,7 @@ import (
 	"github.com/admiralhr99/wayback-robots/internal/archive"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 type options struct {
 	domain      string
@@ -92,9 +92,10 @@ func run() int {
 			werr = out.Flush()
 		}
 		if werr != nil {
-			if !errors.Is(werr, syscall.EPIPE) {
-				fmt.Fprintf(os.Stderr, "error: writing output: %v\n", werr)
+			if errors.Is(werr, syscall.EPIPE) {
+				return 0 // reader went away (| head): not an error
 			}
+			fmt.Fprintf(os.Stderr, "error: writing output: %v\n", werr)
 			return 1
 		}
 	}
@@ -182,7 +183,10 @@ func emit(out *bufio.Writer, entries []archive.Entry, o options) (int, error) {
 
 func readTargets(domain string) ([]string, error) {
 	if domain != "" {
-		return []string{strings.TrimSpace(domain)}, nil
+		if d := strings.TrimSpace(domain); d != "" {
+			return []string{d}, nil
+		}
+		return nil, nil // -d " ": no target, rather than reading stdin
 	}
 	fi, err := os.Stdin.Stat()
 	if err != nil || fi.Mode()&os.ModeCharDevice != 0 {

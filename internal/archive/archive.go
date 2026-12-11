@@ -283,6 +283,11 @@ func requestableURL(target, rule string) string {
 		return rule
 	}
 	p := strings.TrimSuffix(rule, "$")
+	// "//wp-admin" is a path on this site, but as a URL reference it would
+	// name the host wp-admin.
+	if strings.HasPrefix(p, "//") {
+		p = "/" + strings.TrimLeft(p, "/")
+	}
 	if i := strings.IndexByte(p, '*'); i >= 0 {
 		p = p[:i]
 		if p == "" || p == "/" {
@@ -301,10 +306,10 @@ func requestableURL(target, rule string) string {
 func normalizeTarget(target string) string {
 	target = strings.TrimSpace(target)
 	if !strings.Contains(target, "://") {
-		target = "https://" + target
+		target = "https://" + strings.TrimPrefix(target, "//") // also //example.com
 	}
 	if u, err := url.Parse(target); err == nil && u.Host != "" {
-		return u.Scheme + "://" + u.Host
+		return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 	}
 	return strings.TrimRight(target, "/")
 }

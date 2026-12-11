@@ -250,6 +250,9 @@ func TestNormalizeTarget(t *testing.T) {
 		"https://example.com/blog?x=1": "https://example.com",
 		"http://example.com:8080/a#b":  "http://example.com:8080",
 		" sub.example.com/path/to/x ":  "https://sub.example.com",
+		"//example.com":                "https://example.com",
+		"//Example.COM/a":              "https://example.com",
+		"HTTPS://EXAMPLE.com:8443/":    "https://example.com:8443",
 	} {
 		if got := normalizeTarget(in); got != want {
 			t.Errorf("normalizeTarget(%q) = %q, want %q", in, got, want)
@@ -268,6 +271,9 @@ func TestRequestableURL(t *testing.T) {
 		"*":                          "",
 		"https://ex.com/sitemap.xml": "https://ex.com/sitemap.xml",
 		"/private?id=1":              "https://ex.com/private?id=1",
+		"//wp-admin":                 "https://ex.com/wp-admin",
+		"///x//y":                    "https://ex.com/x//y",
+		"//*.php":                    "",
 	} {
 		if got := requestableURL("https://ex.com", in); got != want {
 			t.Errorf("requestableURL(%q) = %q, want %q", in, got, want)
